@@ -1,7 +1,15 @@
 import React, { useState } from 'react';
-import { Key, Shield, CheckCircle2, X, Eye, EyeOff, Sparkles, ExternalLink } from 'lucide-react';
+import { Key, Shield, CheckCircle2, X, Eye, EyeOff, Sparkles, ExternalLink, Info, Globe } from 'lucide-react';
 import { useKeyContext } from '../context/KeyContext';
-import { AVAILABLE_MODELS } from '../services/geminiSemanticEngine';
+import { ProviderId, PROVIDER_DEFAULTS } from '../services/llmRouter';
+
+const PROVIDER_LABELS: Record<ProviderId, string> = {
+  openrouter: 'OpenRouter',
+  groq: 'Groq',
+  github: 'GitHub Models',
+  nim: 'NVIDIA NIM',
+  gemini: 'Gemini'
+};
 
 export const KeyModal: React.FC = () => {
   const {
@@ -14,8 +22,7 @@ export const KeyModal: React.FC = () => {
     isDemoMode,
     setIsDemoMode,
     setIsApiKeySuccessModalOpen,
-    selectedModel,
-    setSelectedModel
+    selectedProvider
   } = useKeyContext();
 
   const [inputKey, setInputKey] = useState(apiKey);
@@ -110,25 +117,12 @@ export const KeyModal: React.FC = () => {
               </div>
             </div>
 
-            {/* Model Architecture Selection */}
-            <div>
-              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                Target Evaluation Model
-              </label>
-              <select
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                className="w-full px-4 py-3 rounded-2xl neo-liquid-input text-xs text-white cursor-pointer focus:outline-none"
-              >
-                {AVAILABLE_MODELS.map((m) => (
-                  <option key={m.id} value={m.id} className="bg-[#030818] text-white">
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-              <p className="text-[11px] text-slate-400 mt-1.5">
-                LoomFrog enforces structured JSON schemas with Gemini&apos;s native <code className="text-cyan-300">responseSchema</code>.
-              </p>
+            {/* Auto-detected Provider Info */}
+            <div className="p-3 rounded-2xl bg-gradient-to-r from-cyan-950/40 to-teal-950/30 border border-cyan-500/30 text-xs flex items-center gap-2">
+              <Globe className="w-4 h-4 text-cyan-400 shrink-0" />
+              <span className="text-slate-300">
+                Provider: <strong className="text-cyan-300">{PROVIDER_LABELS[selectedProvider]}</strong> — Model auto-synced. Change provider in header.
+              </span>
             </div>
 
             {/* Actions */}

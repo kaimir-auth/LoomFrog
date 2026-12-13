@@ -1,14 +1,24 @@
 import React from 'react';
-import { Shield, Sparkles, Key, Cpu, FileCheck, Layers, HelpCircle } from 'lucide-react';
+import { Shield, Sparkles, Key, Cpu, FileCheck, Layers, HelpCircle, Globe } from 'lucide-react';
 import { useKeyContext } from '../context/KeyContext';
-import { AVAILABLE_MODELS } from '../services/geminiSemanticEngine';
+import { ProviderId, PROVIDER_DEFAULTS } from '../services/llmRouter';
 import { LoomFrogLogo } from './LoomFrogLogo';
+
+const PROVIDER_LABELS: Record<ProviderId, string> = {
+  openrouter: 'OpenRouter',
+  groq: 'Groq',
+  github: 'GitHub Models',
+  nim: 'NVIDIA NIM',
+  gemini: 'Gemini'
+};
 
 export const Header: React.FC = () => {
   const {
     hasApiKey,
     isDemoMode,
     toggleDemoMode,
+    selectedProvider,
+    setSelectedProvider,
     selectedModel,
     setSelectedModel,
     activeTab,
@@ -53,17 +63,17 @@ export const Header: React.FC = () => {
             </select>
           </div>
 
-          {/* Model Selector */}
+          {/* Provider Selector */}
           <div className="col-span-1 sm:col-auto flex items-center gap-1.5 bg-[#030818]/80 px-3 py-1.5 rounded-2xl border border-cyan-500/20 min-w-0 shadow-sm">
-            <Cpu className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <Globe className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <select
-              value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
-              className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer font-mono truncate w-full"
+              value={selectedProvider}
+              onChange={(e) => setSelectedProvider(e.target.value as ProviderId)}
+              className="bg-transparent text-xs text-slate-200 focus:outline-none cursor-pointer truncate w-full"
             >
-              {AVAILABLE_MODELS.map((m) => (
-                <option key={m.id} value={m.id} className="bg-[#030818] text-white">
-                  {m.id}
+              {(Object.keys(PROVIDER_LABELS) as ProviderId[]).map((p) => (
+                <option key={p} value={p} className="bg-[#030818] text-white">
+                  {PROVIDER_LABELS[p]}
                 </option>
               ))}
             </select>

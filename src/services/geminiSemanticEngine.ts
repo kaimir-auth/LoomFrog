@@ -1,14 +1,26 @@
 import { BrandDNAProfile, LoomFrogObservationPayload, ObservationItem, SemanticResult } from '../types/brandDna';
+import { LLMRouter, ProviderConfig, LLMRouterError } from './llmRouter';
 
-export const DEFAULT_MODEL = 'gemini-3.6-flash';
+interface LLMKeys {
+  openrouter?: string;
+  groq?: string;
+  github?: string;
+  nim?: string;
+  gemini?: string;
+}
+
+// Default to OpenRouter with Nemotron 3 Ultra free model
+export const DEFAULT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b:free';
 export const FALLBACK_MODEL = 'gemini-3.7-flash';
 
 export const AVAILABLE_MODELS = [
-  { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash (Recommended - Ultra Fast)', speed: 'Fastest' },
+  { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', name: 'Nemotron 3 Ultra 550B (Free via OpenRouter)', speed: 'Fast' },
+  { id: 'gemini-3.6-flash', name: 'Gemini 3.6 Flash', speed: 'Fastest' },
   { id: 'gemini-3.7-flash', name: 'Gemini 3.7 Flash', speed: 'Advanced' }
 ];
 
 export const MODEL_FALLBACK_CHAIN: readonly string[] = [
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
   'gemini-3.6-flash',
   'gemini-3.7-flash'
 ] as const;
@@ -16,7 +28,6 @@ export const MODEL_FALLBACK_CHAIN: readonly string[] = [
 export function getFallbackChainForModel(initialModel: string): string[] {
   const chain: string[] = [];
   const trimmed = initialModel ? initialModel.trim() : '';
-  // Safely normalize discontinued gemini-2.5-pro or empty string to DEFAULT_MODEL
   const safeInitial = (!trimmed || trimmed === 'gemini-2.5-pro') ? DEFAULT_MODEL : trimmed;
 
   chain.push(safeInitial);
@@ -53,9 +64,31 @@ export class GeminiApiError extends Error {
 }
 
 /**
- * Gemini response JSON Schema definition matching LoomFrogObservations.json
+ * Convert Gemini-style schema (UPPERCASE types) to OpenAI-style schema (lowercase types)
  */
-const OBSERVATIONS_SCHEMA = {
+function schemaToOpenAI(schema: any): any {
+  if (Array.isArray(schema)) {
+    return schema.map(schemaToOpenAI);
+  }
+  if (schema && typeof schema === 'object') {
+    const result: any = {};
+    for (const [key, value] of Object.entries(schema)) {
+      let newKey = key;
+      let newValue = schemaToOpenAI(value);
+      if (key === 'type' && typeof value === 'string') {
+        newValue = value.toLowerCase();
+      }
+      result[newKey] = newValue;
+    }
+    return result;
+  }
+  return schema;
+}
+
+/**
+ * OpenAI-style JSON Schema for observations (lowercase types)
+ */
+const OBSERVATIONS_SCHEMA = schemaToOpenAI({
   type: 'OBJECT',
   properties: {
     observations: {
@@ -76,12 +109,12 @@ const OBSERVATIONS_SCHEMA = {
     }
   },
   required: ['observations']
-};
+});
 
 /**
- * Schema for extracting a Brand DNA profile from raw brand guidelines text
+ * OpenAI-style JSON Schema for Brand DNA extraction (lowercase types)
  */
-const BRAND_DNA_EXTRACT_SCHEMA = {
+const BRAND_DNA_EXTRACT_SCHEMA = schemaToOpenAI({
   type: 'OBJECT',
   properties: {
     brandName: { type: 'STRING' },
@@ -118,13 +151,14 @@ const BRAND_DNA_EXTRACT_SCHEMA = {
     }
   },
   required: ['brandName', 'primaryTone', 'formalityScore', 'toneAttributes', 'forbiddenTerms', 'preferredTerms', 'primaryHex', 'secondaryHex', 'rules']
-};
+});
 
 /**
- * Executes direct client-side fetch to Gemini API with automatic model fallback chain
+ * Executes LLM call via LLMRouter with automatic provider fallback chain
+ * Uses OpenRouter (Nemotron 3 Ultra free) as primary, falls back to other providers
  */
 async function callGeminiApi(
-  apiKey: string,
+  apiKey: string | LLMKeys,
   model: string,
   systemInstruction: string,
   userPrompt: string,
@@ -140,262 +174,137 @@ async function callGeminiApi(
     throw new GeminiApiError('Offline Mode Active: No internet connection detected.', 'OFFLINE');
   }
 
-  const contents: any[] = [];
-  const parts: any[] = [];
-
-  // Parse image options (supports legacy string param or options object with multiple images)
-  const imageList: string[] = [];
+  // Parse options
+  let imageBase64: string | undefined;
+  let imagesBase64: string[] | undefined;
   let tools: any[] | undefined;
   let onStatusUpdate: ((status: string) => void) | undefined;
 
   if (typeof optionsOrImageBase64 === 'string' && optionsOrImageBase64) {
-    imageList.push(optionsOrImageBase64);
+    imageBase64 = optionsOrImageBase64;
   } else if (optionsOrImageBase64 && typeof optionsOrImageBase64 === 'object') {
-    if (optionsOrImageBase64.imageBase64) {
-      imageList.push(optionsOrImageBase64.imageBase64);
-    }
-    if (Array.isArray(optionsOrImageBase64.imagesBase64)) {
-      imageList.push(...optionsOrImageBase64.imagesBase64);
-    }
-    if (optionsOrImageBase64.tools) {
-      tools = optionsOrImageBase64.tools;
-    }
-    if (typeof optionsOrImageBase64.onStatusUpdate === 'function') {
-      onStatusUpdate = optionsOrImageBase64.onStatusUpdate;
-    }
+    imageBase64 = optionsOrImageBase64.imageBase64;
+    imagesBase64 = optionsOrImageBase64.imagesBase64;
+    tools = optionsOrImageBase64.tools;
+    onStatusUpdate = optionsOrImageBase64.onStatusUpdate;
   }
 
-  for (const img of imageList) {
-    if (!img) continue;
-    const cleanBase64 = img.replace(/^data:image\/[a-zA-Z0-9.+]+;base64,/, '');
-    const mimeMatch = img.match(/^data:(image\/[a-zA-Z0-9.+]+);base64,/);
-    const mimeType = mimeMatch ? mimeMatch[1] : 'image/png';
-    parts.push({
-      inlineData: {
-        mimeType,
-        data: cleanBase64
+  // Normalize keys to object
+  const keys: LLMKeys = typeof apiKey === 'string' ? { openrouter: apiKey } : apiKey;
+
+  // Configure provider chain - only include providers with valid keys
+  const initialModel = model || DEFAULT_MODEL;
+  const providerConfigs: ProviderConfig[] = [];
+
+  // OpenRouter (primary)
+  if (keys.openrouter) {
+    providerConfigs.push({
+      id: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      apiKey: keys.openrouter,
+      model: initialModel === 'nvidia/nemotron-3-ultra-550b-a55b:free' ? 'nvidia/nemotron-3-ultra-550b-a55b:free' : initialModel,
+      supportsStrictJsonSchema: true,
+      extraHeaders: {
+        'HTTP-Referer': 'https://loomfrog.app',
+        'X-Title': 'LoomFrog Brand DNA Guardian'
       }
     });
   }
 
-  parts.push({ text: userPrompt });
-  contents.push({ parts });
-
-  const initialModel = model || DEFAULT_MODEL;
-  const modelsToTry = getFallbackChainForModel(initialModel);
-  const failureHistory: Array<{ model: string; error: string; status?: number }> = [];
-
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const currentModel = modelsToTry[i];
-    const isLastModel = i === modelsToTry.length - 1;
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${currentModel}:generateContent`;
-
-    const currentRequestBody: any = {
-      contents,
-      systemInstruction: {
-        parts: [{ text: systemInstruction }]
-      },
-      generationConfig: {
-        temperature: 0.2,
-        topP: 0.95,
-        responseMimeType: 'application/json',
-        responseSchema: schema
-      }
-    };
-
-    if (tools && tools.length > 0) {
-      currentRequestBody.tools = tools;
-    }
-
-    try {
-      let response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify(currentRequestBody)
-      });
-
-      // Special handling: if endpoint rejects url_context tools with 400, retry once without tools on this same model
-      if (!response.ok && response.status === 400 && currentRequestBody.tools) {
-        delete currentRequestBody.tools;
-        const retryRes = await fetch(endpoint, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey
-          },
-          body: JSON.stringify(currentRequestBody)
-        });
-        if (retryRes.ok) {
-          response = retryRes;
-        }
-      }
-
-      if (!response.ok) {
-        const errorJson = await response.json().catch(() => ({}));
-        const status = response.status;
-        const errorMessage = errorJson.error?.message || response.statusText || `HTTP ${status}`;
-
-        // -------------------------------------------------------------
-        // When NOT to fall back:
-        // -------------------------------------------------------------
-        // 1. API Key errors (HTTP 401 or HTTP 403, or 400 mentioning API key)
-        // This is an invalid key issue, not a model availability issue. Surface immediately.
-        if (status === 401 || status === 403 || (status === 400 && errorMessage.toLowerCase().includes('api key'))) {
-          throw new GeminiApiError(
-            'API Key Invalid or Expired. Please check your key in API Key Settings.',
-            'INVALID_KEY',
-            status
-          );
-        }
-
-        // 2. HTTP 400 (Bad Request / Schema error / Malformed payload)
-        // Real bug in request itself. Never silently swap models.
-        if (status === 400) {
-          throw new GeminiApiError(
-            `Gemini Request Error (HTTP 400): ${errorMessage}`,
-            'GENERIC',
-            400
-          );
-        }
-
-        // -------------------------------------------------------------
-        // When TO fall back to the next model in the chain:
-        // - HTTP 503 (Server overloaded / high demand / UNAVAILABLE)
-        // - HTTP 429 (Rate limited / Quota exhausted on this model)
-        // - HTTP 404 (Model deprecated / unavailable / not found)
-        // - HTTP 500, 502, 504 (Transient server errors)
-        // -------------------------------------------------------------
-        const isDeprecation404 =
-          status === 404 ||
-          errorMessage.toLowerCase().includes('no longer available') ||
-          errorMessage.toLowerCase().includes('is not found for api version') ||
-          errorMessage.toLowerCase().includes('is not supported for generatecontent') ||
-          errorMessage.toLowerCase().includes('model not found');
-
-        const isFallbackEligible =
-          status === 503 ||
-          status === 429 ||
-          status === 500 ||
-          status === 502 ||
-          status === 504 ||
-          isDeprecation404 ||
-          errorMessage.toLowerCase().includes('resourceexhausted') ||
-          errorMessage.toLowerCase().includes('overloaded') ||
-          errorMessage.toLowerCase().includes('capacity');
-
-        failureHistory.push({ model: currentModel, error: errorMessage, status });
-
-        if (isFallbackEligible && !isLastModel) {
-          const nextModel = modelsToTry[i + 1];
-          const reasonLabel = status === 503
-            ? 'temporarily overloaded (503)'
-            : status === 429
-            ? 'rate limited (429)'
-            : isDeprecation404
-            ? 'unavailable / deprecated (404)'
-            : `server error (${status})`;
-
-          const notice = `${currentModel} was ${reasonLabel}. Automatically falling back to ${nextModel}...`;
-          onStatusUpdate?.(notice);
-          console.warn(`[Gemini Fallback] ${notice} (${errorMessage})`);
-          continue; // advance to next model in the chain
-        }
-
-        // If this was the last model in the chain, fail with comprehensive chain summary
-        if (isLastModel) {
-          const chainSummary = modelsToTry.join(' → ');
-          throw new GeminiApiError(
-            `All models in the fallback chain failed (${chainSummary}). Last error on ${currentModel} (HTTP ${status}): ${errorMessage}`,
-            isDeprecation404 ? 'MODEL_DEPRECATED' : status === 429 ? 'RATE_LIMIT' : 'GENERIC',
-            status
-          );
-        }
-
-        // Any other non-400 error before last model: attempt next model in chain
-        const nextModel = modelsToTry[i + 1];
-        const notice = `${currentModel} encountered error (${status}), falling back to ${nextModel}...`;
-        onStatusUpdate?.(notice);
-        console.warn(`[Gemini Fallback] ${notice}`);
-        continue;
-      }
-
-      // Successful HTTP response: parse body
-      const responseData = await response.json();
-      const parts = responseData.candidates?.[0]?.content?.parts;
-      const textPart = Array.isArray(parts) ? parts.find((p: any) => typeof p?.text === 'string') : null;
-      const rawText = textPart?.text || parts?.[0]?.text;
-
-      if (!rawText) {
-        failureHistory.push({ model: currentModel, error: 'Empty candidate text', status: 200 });
-        if (!isLastModel) {
-          const nextModel = modelsToTry[i + 1];
-          onStatusUpdate?.(`${currentModel} returned empty response, falling back to ${nextModel}...`);
-          continue;
-        }
-        throw new GeminiApiError('Gemini API returned an empty candidate response.', 'MALFORMED_JSON');
-      }
-
-      let parsedData: any;
-      try {
-        const cleanedText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-        parsedData = JSON.parse(cleanedText);
-      } catch {
-        failureHistory.push({ model: currentModel, error: 'Malformed JSON response', status: 200 });
-        if (!isLastModel) {
-          const nextModel = modelsToTry[i + 1];
-          onStatusUpdate?.(`${currentModel} returned invalid JSON, falling back to ${nextModel}...`);
-          continue;
-        }
-        throw new GeminiApiError('Malformed JSON payload received from Gemini model.', 'MALFORMED_JSON');
-      }
-
-      // Check if fallback was used
-      const fallbackNotice = currentModel !== initialModel
-        ? `Note: ${initialModel} was temporarily unavailable, so this request used ${currentModel} instead.`
-        : undefined;
-
-      return {
-        data: parsedData,
-        usedModel: currentModel,
-        originalModel: initialModel,
-        fallbackNotice
-      };
-
-    } catch (networkOrThrownErr: any) {
-      if (networkOrThrownErr instanceof GeminiApiError) {
-        // If it's INVALID_KEY or HTTP 400 or already all models failed, throw immediately
-        if (
-          networkOrThrownErr.errorType === 'INVALID_KEY' ||
-          networkOrThrownErr.statusCode === 400 ||
-          networkOrThrownErr.message.startsWith('All models in the fallback chain failed')
-        ) {
-          throw networkOrThrownErr;
-        }
-      }
-
-      const errMsg = networkOrThrownErr?.message || 'Network fetch failure';
-      failureHistory.push({ model: currentModel, error: errMsg });
-
-      if (!isLastModel) {
-        const nextModel = modelsToTry[i + 1];
-        const notice = `${currentModel} network error, falling back to ${nextModel}...`;
-        onStatusUpdate?.(notice);
-        console.warn(`[Gemini Fallback] ${notice}`, networkOrThrownErr);
-        continue;
-      }
-
-      const chainSummary = modelsToTry.join(' → ');
-      throw new GeminiApiError(
-        `All models in the fallback chain failed (${chainSummary}). Network error on ${currentModel}: ${errMsg}`,
-        'GENERIC'
-      );
-    }
+  // Groq
+  if (keys.groq) {
+    providerConfigs.push({
+      id: 'groq',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      apiKey: keys.groq,
+      model: 'llama-3.3-70b-versatile',
+      supportsStrictJsonSchema: true
+    });
   }
 
-  throw new GeminiApiError('Gemini API call failed across all candidate models in fallback chain.', 'GENERIC');
+  // GitHub Models
+  if (keys.github) {
+    providerConfigs.push({
+      id: 'github',
+      baseUrl: 'https://models.inference.ai.azure.com',
+      apiKey: keys.github,
+      model: 'gpt-4o',
+      supportsStrictJsonSchema: false
+    });
+  }
+
+  // NVIDIA NIM
+  if (keys.nim) {
+    providerConfigs.push({
+      id: 'nim',
+      baseUrl: 'https://integrate.api.nvidia.com/v1',
+      apiKey: keys.nim,
+      model: 'meta/llama-3.1-70b-instruct',
+      supportsStrictJsonSchema: false
+    });
+  }
+
+  // Gemini
+  if (keys.gemini) {
+    providerConfigs.push({
+      id: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: keys.gemini,
+      model: 'gemini-3.6-flash',
+      supportsStrictJsonSchema: true
+    });
+  }
+
+  if (providerConfigs.length === 0) {
+    throw new GeminiApiError('No API keys configured for any provider', 'INVALID_KEY');
+  }
+
+  const router = new LLMRouter(providerConfigs, onStatusUpdate);
+
+  try {
+    const result = await router.call({
+      userPrompt,
+      systemPrompt: systemInstruction,
+      schema,
+      temperature: 0.2,
+      maxTokens: 4096,
+      imageBase64,
+      imagesBase64
+    });
+
+    // Map LLMRouterError to GeminiApiError for compatibility
+    return {
+      data: result.data,
+      usedModel: result.usedModel,
+      originalModel: initialModel,
+      fallbackNotice: result.fallbackNotice
+    };
+
+  } catch (error: any) {
+    if (error instanceof LLMRouterError) {
+      // Map router errors to GeminiApiError types
+      const errorTypeMap: Record<string, GeminiApiError['errorType']> = {
+        INVALID_KEY: 'INVALID_KEY',
+        RATE_LIMIT: 'RATE_LIMIT',
+        QUOTA_EXHAUSTED: 'QUOTA_EXHAUSTED',
+        MALFORMED_JSON: 'MALFORMED_JSON',
+        OFFLINE: 'OFFLINE',
+        MODEL_DEPRECATED: 'MODEL_DEPRECATED',
+        PROVIDER_UNAVAILABLE: 'GENERIC',
+        GENERIC: 'GENERIC'
+      };
+
+      throw new GeminiApiError(
+        error.message,
+        errorTypeMap[error.errorType] || 'GENERIC',
+        error.statusCode
+      );
+    }
+    throw new GeminiApiError(
+      error?.message || 'Unknown error from LLM router',
+      'GENERIC'
+    );
+  }
 }
 
 /**

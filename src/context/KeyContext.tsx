@@ -2,6 +2,38 @@ import React, { createContext, useContext, useState, useEffect, ReactNode } from
 import { BrandDNAProfile, AuditReport, LifecycleState } from '../types/brandDna';
 import { DEFAULT_BRAND_PROFILES, PRECOMPUTED_DEMO_AUDIT, DEMO_SAMPLE_DRAFTS } from '../data/sampleBrandProfiles';
 import { DEFAULT_MODEL, AVAILABLE_MODELS } from '../services/geminiSemanticEngine';
+import { ProviderId, PROVIDER_DEFAULTS } from '../services/llmRouter';
+
+/**
+ * Detect provider from API key prefix and return appropriate model
+ */
+function detectProviderAndModel(key: string): { model: string; provider: ProviderId } | null {
+  const trimmed = key.trim();
+  if (trimmed.startsWith('sk-or-v1-')) {
+    return { model: 'nvidia/nemotron-3-ultra-550b-a55b:free', provider: 'openrouter' };
+  }
+  if (trimmed.startsWith('AIzaSy')) {
+    return { model: 'gemini-3.6-flash', provider: 'gemini' };
+  }
+  if (trimmed.startsWith('gsk_')) {
+    return { model: 'llama-3.3-70b-versatile', provider: 'groq' };
+  }
+  if (trimmed.startsWith('ghp_') || trimmed.startsWith('github_pat_')) {
+    return { model: 'gpt-4o', provider: 'github' };
+  }
+  if (trimmed.startsWith('nvapi-')) {
+    return { model: 'meta/llama-3.1-70b-instruct', provider: 'nim' };
+  }
+  return null;
+}
+
+const PROVIDER_LABELS: Record<ProviderId, string> = {
+  openrouter: 'OpenRouter',
+  groq: 'Groq',
+  github: 'GitHub Models',
+  nim: 'NVIDIA NIM',
+  gemini: 'Gemini'
+};
 
 interface KeyContextType {
   // In-Memory API Key (never written to storage)
@@ -36,7 +68,11 @@ interface KeyContextType {
   setIsCreateProfileModalOpen: (open: boolean) => void;
   createNewBrandProfile: (name: string) => BrandDNAProfile;
 
-  // Model Selection
+  // Provider Selection (UI-facing)
+  selectedProvider: ProviderId;
+  setSelectedProvider: (provider: ProviderId) => void;
+
+  // Model Selection (internal, auto-synced from provider)
   selectedModel: string;
   setSelectedModel: (model: string) => void;
 
@@ -114,7 +150,16 @@ export const KeyProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
   const [apiKey, setApiKeyState] = useState<string>('');
 
   const setApiKey = (key: string) => {
-    setApiKeyState(key.trim());
+    const trimmed = key.trim();
+    setApiKeyState(trimmed);
+
+    // Auto-detect provider and set model
+    const detected = detectProviderAndModel(trimmed);
+    if (detected) {
+      setSelectedProvider(detected.provider);
+      setSelectedModel(detected.model);
+      console.log(`[KeyContext] Auto-detected ${detected.provider}, set model to ${detected.model}`);
+    }
   };
 
   const clearApiKey = () => {
@@ -153,10 +198,17 @@ export const KeyProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
     });
   };
 
-  // 3. Model Configuration
+  // 3. Provider & Model Configuration
+  const [selectedProvider, setSelectedProvider] = useState<ProviderId>('openrouter');
   const [selectedModel, setSelectedModel] = useState<string>(DEFAULT_MODEL);
 
-  // Automatically migrate any legacy/deprecated model selection (e.g. gemini-2.5-pro, gemini-2.5-flash) to DEFAULT_MODEL
+  // Sync model when provider changes (use provider's default model)
+  useEffect(() => {
+    const defaultModel = PROVIDER_DEFAULTS[selectedProvider]?.model || DEFAULT_MODEL;
+    setSelectedModel(defaultModel);
+  }, [selectedProvider]);
+
+  // Automatically migrate any legacy/deprecated model selection
   useEffect(() => {
     if (
       selectedModel === 'gemini-2.5-pro' ||
@@ -523,6 +575,8 @@ export const KeyProvider: React.FC<{ children: ReactNode }> = ({ children }) => 
         setIsOnboardingModalOpen,
         hasCompletedOnboarding,
         setHasCompletedOnboarding,
+        selectedProvider,
+        setSelectedProvider,
         selectedModel,
         setSelectedModel,
         brandProfiles,
