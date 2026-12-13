@@ -15,7 +15,7 @@ import {
 import { ScoreGauge } from '../ScoreGauge';
 import { DiffCard } from '../DiffCard';
 import { BorderGlow } from '../BorderGlow';
-import { AuditReport, BrandDNAProfile } from '../../types/brandDna';
+import { AuditReport, BrandDNAProfile, AuditScoreMatrix } from '../../types/brandDna';
 import { useKeyContext } from '../../context/KeyContext';
 
 interface DiagnosticDashboardProps {
